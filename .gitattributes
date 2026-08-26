@@ -1,0 +1,9 @@
+# Force LF regardless of the cloning machine's git config — a shell script checked out with
+# CRLF line endings fails on Linux/macOS with a "bad interpreter" error on the shebang line.
+*.sh text eol=lf
+mvnw text eol=lf
+*.tf text eol=lf
+
+# Windows-only scripts should keep CRLF
+*.cmd text eol=crlf
+*.bat text eol=crlf

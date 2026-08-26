@@ -1,0 +1,762 @@
+import { useState, useEffect, useRef } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import mermaid from 'mermaid'
+import { GIFEncoder, quantize, applyPalette } from 'gifenc'
+import './App.css'
+
+mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
+
+// Real AWS service icons for architecture-beta diagrams (855+ icons, from AWS's own official
+// Architecture Icons set, packaged for Mermaid by github.com/harmalh/aws-mermaid-icons). Served
+// from our own /public — not fetched from a third-party CDN at runtime, so this doesn't add a
+// live external dependency. Icon reference syntax in diagrams: (aws:amazon-rds), (aws:aws-fargate), etc.
+mermaid.registerIconPacks([
+  { name: 'aws', loader: () => fetch('/aws-icons.json').then((res) => res.json()) },
+])
+// Note: mermaid renders labels via <foreignObject> (HTML embedded in SVG) in this version even
+// with flowchart.htmlLabels:false requested, and any foreignObject content taints a <canvas> on
+// export (getImageData/toDataURL throw) regardless of origin. The GIF export below sidesteps
+// this by parsing the mermaid source and drawing its own canvas rendering instead of
+// rasterizing the live SVG — see parsedGraphToGifBlob.
+
+/**
+ * Parses a mermaid `flowchart`/`graph` OR `architecture-beta` source into a simple graph
+ * structure. Best-effort: both mermaid grammars have more variants than covered here — this
+ * handles what our own backend and Copilot's diagrams actually produce. Shared by both the
+ * draw.io/Lucidchart XML export and the GIF export (the latter draws its own canvas rendering
+ * rather than rasterizing mermaid's live SVG — see parsedGraphToGifBlob).
+ */
+function parseMermaidFlowchart(mermaidCode) {
+  const lines = mermaidCode.split('\n').map((l) => l.trim()).filter(Boolean)
+  const isArchitecture = /^architecture-beta/i.test(lines[0] || '')
+
+  if (isArchitecture) return parseArchitectureBeta(lines)
+
+  const isVertical = /^(flowchart|graph)\s+(TD|TB)/i.test(lines[0] || '')
+
+  const nodeOrder = []
+  const nodeLabels = new Map()
+  const edges = []
+
+  const nodeDeclRe = /^([A-Za-z0-9_]+)\s*[[({]+\s*"?([^"[\](){}]*)"?\s*[\])}]+/
+  const edgeRe = /^([A-Za-z0-9_]+)\s*(-->|-\.->|==>|-\.-|---)\s*(?:\|"?([^"|]*)"?\|)?\s*([A-Za-z0-9_]+)/
+
+  function ensureNode(id, label) {
+    if (!nodeLabels.has(id)) {
+      nodeOrder.push(id)
+      nodeLabels.set(id, label || id)
+    } else if (label) {
+      nodeLabels.set(id, label)
+    }
+  }
+
+  for (const line of lines) {
+    const edgeMatch = line.match(edgeRe)
+    if (edgeMatch) {
+      const [, from, arrow, label, to] = edgeMatch
+      ensureNode(from)
+      ensureNode(to)
+      edges.push({ from, to, label: label || '', dashed: arrow.includes('.') })
+      continue
+    }
+    const nodeMatch = line.match(nodeDeclRe)
+    if (nodeMatch) {
+      const [, id, label] = nodeMatch
+      ensureNode(id, label)
+    }
+  }
+
+  return { isVertical, nodeOrder, nodeLabels, edges }
+}
+
+/**
+ * architecture-beta syntax: `service id(icon)[Label] in parent`, `group id(icon)[Label] in
+ * parent`, and edges as `id1:SIDE arrow SIDE:id2` (SIDE = T/B/L/R, arrow = -->/<-->/<--). Groups
+ * are parsed (so they don't get misread as edges) but not rendered as boxes here — the GIF/
+ * drawio exporters only draw a flat box-per-service layout, no nested containers.
+ */
+function parseArchitectureBeta(lines) {
+  const nodeOrder = []
+  const nodeLabels = new Map()
+  const edges = []
+
+  const serviceRe = /^(?:service|group)\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*\[([^\]]*)\]/;
+  const edgeRe = /^([A-Za-z0-9_]+)(?:\{group\})?\s*:\s*[TBLR]\s*(-->|<-->|<--)\s*[TBLR]\s*:\s*([A-Za-z0-9_]+)(?:\{group\})?/;
+
+  for (const line of lines) {
+    const svcMatch = line.match(serviceRe)
+    if (svcMatch && line.startsWith('service')) {
+      const [, id, label] = svcMatch
+      if (!nodeLabels.has(id)) {
+        nodeOrder.push(id)
+        nodeLabels.set(id, label || id)
+      }
+      continue
+    }
+    const edgeMatch = line.match(edgeRe)
+    if (edgeMatch) {
+      const [, from, arrow, to] = edgeMatch
+      if (nodeLabels.has(from) && nodeLabels.has(to)) {
+        edges.push({ from, to, label: '', dashed: arrow === '<-->' })
+      }
+    }
+  }
+
+  return { isVertical: false, nodeOrder, nodeLabels, edges }
+}
+
+function mermaidFlowchartToDrawioXml(mermaidCode, diagramName) {
+  const { isVertical, nodeOrder, nodeLabels, edges } = parseMermaidFlowchart(mermaidCode)
+
+  const NODE_W = 180
+  const NODE_H = 60
+  const GAP = 60
+  const cells = []
+  const idFor = (id) => `n_${id}`
+
+  nodeOrder.forEach((id, i) => {
+    const x = isVertical ? 40 : 40 + i * (NODE_W + GAP)
+    const y = isVertical ? 40 + i * (NODE_H + GAP) : 40
+    cells.push(
+      `<mxCell id="${idFor(id)}" value="${escapeXml(nodeLabels.get(id))}" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">` +
+        `<mxGeometry x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" as="geometry" /></mxCell>`
+    )
+  })
+
+  edges.forEach((e, i) => {
+    const style = e.dashed
+      ? 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;'
+      : 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;'
+    cells.push(
+      `<mxCell id="e_${i}" value="${escapeXml(e.label)}" style="${style}" edge="1" parent="1" source="${idFor(e.from)}" target="${idFor(e.to)}">` +
+        `<mxGeometry relative="1" as="geometry" /></mxCell>`
+    )
+  })
+
+  const now = new Date().toISOString()
+  return (
+    `<mxfile host="app.diagrams.net" modified="${now}" agent="RefactorAI" version="24.7.17" type="device">` +
+    `<diagram id="refactorai-architecture" name="${escapeXml(diagramName || 'Architecture')}">` +
+    `<mxGraphModel dx="800" dy="600" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="850" pageHeight="1100" math="0" shadow="0">` +
+    `<root><mxCell id="0" /><mxCell id="1" parent="0" />${cells.join('')}</root>` +
+    `</mxGraphModel></diagram></mxfile>`
+  )
+}
+
+function escapeXml(str) {
+  return String(str ?? '').replace(/[<>&"']/g, (c) => ({
+    '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;',
+  }[c]))
+}
+
+// 8081 is the convention for your real, Copilot-backed backend (planner.provider=copilot),
+// started via `.\mvnw.cmd spring-boot:run "-Dspring-boot.run.arguments=--planner.provider=copilot --server.port=8081"`.
+// Change this back to 8080 (or edit the field in the UI) to point at a local-heuristic-only instance instead.
+const DEFAULT_API_BASE = 'http://localhost:8081/api'
+
+let mermaidIdCounter = 0
+
+const DIAGRAM_BG_COLOR = '#131620' // matches --bg-elevated
+const NODE_FILL = '#1e2130'
+const NODE_STROKE = '#818cf8'
+const NODE_TEXT = '#e8eaf1'
+const EDGE_COLOR = '#8b93a7'
+const EDGE_TEXT = '#a5b4fc'
+const GIF_NODE_W = 200
+const GIF_NODE_H = 70
+const GIF_GAP = 70
+const GIF_PADDING = 50
+
+/**
+ * Draws the parsed graph directly with canvas primitives instead of rasterizing mermaid's own
+ * SVG — mermaid renders labels via <foreignObject> (HTML embedded in SVG) in this version even
+ * with htmlLabels:false requested, and *any* foreignObject content taints a canvas on
+ * getImageData/toDataURL, regardless of origin. Drawing our own boxes/arrows/text sidesteps
+ * that entirely. Visually simpler than mermaid's real rendering, but reliable, and it reuses
+ * the exact same parse + layout as the draw.io export for consistency between the two.
+ */
+function parsedGraphToGifBlob(mermaidCode) {
+  const { isVertical, nodeOrder, nodeLabels, edges } = parseMermaidFlowchart(mermaidCode)
+  if (nodeOrder.length === 0) throw new Error('No nodes found to render')
+
+  const positions = new Map()
+  nodeOrder.forEach((id, i) => {
+    const x = isVertical ? GIF_PADDING : GIF_PADDING + i * (GIF_NODE_W + GIF_GAP)
+    const y = isVertical ? GIF_PADDING + i * (GIF_NODE_H + GIF_GAP) : GIF_PADDING
+    positions.set(id, { x, y })
+  })
+
+  const width = isVertical
+    ? GIF_NODE_W + GIF_PADDING * 2
+    : nodeOrder.length * (GIF_NODE_W + GIF_GAP) - GIF_GAP + GIF_PADDING * 2
+  const height = isVertical
+    ? nodeOrder.length * (GIF_NODE_H + GIF_GAP) - GIF_GAP + GIF_PADDING * 2
+    : GIF_NODE_H + GIF_PADDING * 2
+
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  ctx.fillStyle = DIAGRAM_BG_COLOR
+  ctx.fillRect(0, 0, width, height)
+
+  function center(id) {
+    const p = positions.get(id)
+    return { cx: p.x + GIF_NODE_W / 2, cy: p.y + GIF_NODE_H / 2 }
+  }
+
+  // edges first, so they sit behind the node boxes
+  ctx.strokeStyle = EDGE_COLOR
+  ctx.fillStyle = EDGE_TEXT
+  ctx.font = '13px sans-serif'
+  ctx.textAlign = 'center'
+  edges.forEach((e) => {
+    const from = positions.get(e.from)
+    const to = positions.get(e.to)
+    if (!from || !to) return
+    const a = center(e.from)
+    const b = center(e.to)
+    ctx.save()
+    ctx.setLineDash(e.dashed ? [6, 4] : [])
+    ctx.beginPath()
+    ctx.moveTo(a.cx, a.cy)
+    ctx.lineTo(b.cx, b.cy)
+    ctx.stroke()
+    ctx.restore()
+    // simple arrowhead at the target end
+    const angle = Math.atan2(b.cy - a.cy, b.cx - a.cx)
+    const headLen = 10
+    ctx.beginPath()
+    ctx.moveTo(b.cx, b.cy)
+    ctx.lineTo(b.cx - headLen * Math.cos(angle - Math.PI / 6), b.cy - headLen * Math.sin(angle - Math.PI / 6))
+    ctx.lineTo(b.cx - headLen * Math.cos(angle + Math.PI / 6), b.cy - headLen * Math.sin(angle + Math.PI / 6))
+    ctx.closePath()
+    ctx.fillStyle = EDGE_COLOR
+    ctx.fill()
+    if (e.label) {
+      ctx.fillStyle = EDGE_TEXT
+      ctx.fillText(e.label, (a.cx + b.cx) / 2, (a.cy + b.cy) / 2 - 8)
+    }
+  })
+
+  // nodes on top
+  nodeOrder.forEach((id) => {
+    const { x, y } = positions.get(id)
+    ctx.fillStyle = NODE_FILL
+    ctx.strokeStyle = NODE_STROKE
+    ctx.lineWidth = 2
+    const r = 8
+    ctx.beginPath()
+    ctx.moveTo(x + r, y)
+    ctx.arcTo(x + GIF_NODE_W, y, x + GIF_NODE_W, y + GIF_NODE_H, r)
+    ctx.arcTo(x + GIF_NODE_W, y + GIF_NODE_H, x, y + GIF_NODE_H, r)
+    ctx.arcTo(x, y + GIF_NODE_H, x, y, r)
+    ctx.arcTo(x, y, x + GIF_NODE_W, y, r)
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+
+    ctx.fillStyle = NODE_TEXT
+    ctx.font = '14px sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(nodeLabels.get(id), x + GIF_NODE_W / 2, y + GIF_NODE_H / 2, GIF_NODE_W - 16)
+  })
+
+  const { data } = ctx.getImageData(0, 0, width, height)
+  const palette = quantize(data, 256)
+  const index = applyPalette(data, palette)
+
+  const gif = GIFEncoder()
+  gif.writeFrame(index, width, height, { palette })
+  gif.finish()
+
+  return new Blob([gif.bytes()], { type: 'image/gif' })
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+function MermaidDiagram({ code }) {
+  const containerRef = useRef(null)
+  const [error, setError] = useState(null)
+  const [downloading, setDownloading] = useState(false)
+  const [downloadError, setDownloadError] = useState(null)
+
+  useEffect(() => {
+    let cancelled = false
+    const id = `mermaid-diagram-${++mermaidIdCounter}`
+    mermaid
+      .render(id, code)
+      .then(({ svg }) => {
+        if (!cancelled && containerRef.current) containerRef.current.innerHTML = svg
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err.message)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [code])
+
+  function handleDownloadGif() {
+    setDownloadError(null)
+    setDownloading(true)
+    try {
+      const blob = parsedGraphToGifBlob(code)
+      downloadBlob(blob, `architecture-diagram-${Date.now()}.gif`)
+    } catch (err) {
+      setDownloadError(err.message)
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  function handleDownloadDrawio() {
+    setDownloadError(null)
+    try {
+      const xml = mermaidFlowchartToDrawioXml(code, 'Architecture')
+      downloadBlob(new Blob([xml], { type: 'application/xml' }), `architecture-diagram-${Date.now()}.drawio`)
+    } catch (err) {
+      setDownloadError(err.message)
+    }
+  }
+
+  if (error) {
+    return (
+      <div className="mermaid-error">
+        Diagram failed to render: {error}
+        <pre>{code}</pre>
+      </div>
+    )
+  }
+  return (
+    <div className="mermaid-wrapper">
+      <div className="mermaid-diagram" ref={containerRef} />
+      <div className="mermaid-toolbar">
+        <button type="button" onClick={handleDownloadGif} disabled={downloading} className="mermaid-download-btn">
+          {downloading ? 'Exporting…' : '⬇ GIF'}
+        </button>
+        <button type="button" onClick={handleDownloadDrawio} className="mermaid-download-btn">
+          ⬇ draw.io / Lucidchart (.drawio)
+        </button>
+        {downloadError && <span className="mermaid-download-error">{downloadError}</span>}
+      </div>
+    </div>
+  )
+}
+
+function MarkdownReport({ markdown }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        pre({ children }) {
+          const child = Array.isArray(children) ? children[0] : children
+          if (child?.type === MermaidDiagram) return child
+          return <pre>{children}</pre>
+        },
+        code({ className, children }) {
+          if (/language-(mermaid|mmd)/i.test(className || '')) {
+            return <MermaidDiagram code={String(children).replace(/\n$/, '')} />
+          }
+          return <code className={className}>{children}</code>
+        },
+      }}
+    >
+      {markdown}
+    </ReactMarkdown>
+  )
+}
+
+function StatTable({ title, rows, columns }) {
+  if (!rows || rows.length === 0) {
+    return (
+      <section className="panel">
+        <h3>{title} (0)</h3>
+        <p className="empty">None found.</p>
+      </section>
+    )
+  }
+  return (
+    <section className="panel">
+      <h3>{title} ({rows.length})</h3>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>{columns.map((c) => <th key={c.key}>{c.label}</th>)}</tr>
+          </thead>
+          <tbody>
+            {rows.map((row, i) => (
+              <tr key={i}>
+                {columns.map((c) => <td key={c.key}>{row[c.key]}</td>)}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+export default function App() {
+  const [apiBase, setApiBase] = useState(DEFAULT_API_BASE)
+  const [sourceMode, setSourceMode] = useState('path')
+  const [repoUrl, setRepoUrl] = useState('')
+  const [repoPath, setRepoPath] = useState('')
+
+  const [includeInfraRepo, setIncludeInfraRepo] = useState(false)
+  const [infraSourceMode, setInfraSourceMode] = useState('path')
+  const [infraRepoUrl, setInfraRepoUrl] = useState('')
+  const [infraRepoPath, setInfraRepoPath] = useState('')
+
+  const [instructions, setInstructions] = useState('')
+
+  const [analysis, setAnalysis] = useState(null)
+  const [reportMarkdown, setReportMarkdown] = useState(null)
+  const [awsPlanMarkdown, setAwsPlanMarkdown] = useState(null)
+
+  const [analyzing, setAnalyzing] = useState(false)
+  const [planning, setPlanning] = useState(false)
+  const [generatingAwsPlan, setGeneratingAwsPlan] = useState(false)
+  const [error, setError] = useState(null)
+
+  async function handleAnalyze(e) {
+    e.preventDefault()
+    setError(null)
+    setAnalysis(null)
+    setReportMarkdown(null)
+    setAwsPlanMarkdown(null)
+    setAnalyzing(true)
+    try {
+      const body = sourceMode === 'url' ? { repoUrl } : { repoPath }
+      if (includeInfraRepo) {
+        if (infraSourceMode === 'url') body.infraRepoUrl = infraRepoUrl
+        else body.infraRepoPath = infraRepoPath
+      }
+      const res = await fetch(`${apiBase}/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.message || 'Analysis failed')
+      setAnalysis(data)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setAnalyzing(false)
+    }
+  }
+
+  async function handleGeneratePlan() {
+    if (!analysis) return
+    setError(null)
+    setPlanning(true)
+    try {
+      const res = await fetch(`${apiBase}/plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ analysis, instructions }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.message || 'Plan generation failed')
+      setReportMarkdown(data.reportMarkdown)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setPlanning(false)
+    }
+  }
+
+  async function handleGenerateAwsPlan() {
+    if (!analysis?.infraSummary) return
+    setError(null)
+    setGeneratingAwsPlan(true)
+    try {
+      const res = await fetch(`${apiBase}/infra-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ infraSummary: analysis.infraSummary, instructions }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.message || 'AWS Terraform plan generation failed')
+      setAwsPlanMarkdown(data.reportMarkdown)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setGeneratingAwsPlan(false)
+    }
+  }
+
+  return (
+    <div className="app">
+      <header className="hero">
+        <div className="brand-row">
+          <div className="brand-mark">🧩</div>
+          <h1>RefactorAI</h1>
+        </div>
+        <p className="subtitle">MVP: static analysis + refactor plan, single repo, single pass.</p>
+      </header>
+
+      <form className="panel" onSubmit={handleAnalyze}>
+        <div className="panel-heading">
+          <span className="step-badge">1</span>
+          <h2>Ingest repo</h2>
+          <div className="api-base-field">
+            <label htmlFor="api-base-input">API</label>
+            <input
+              id="api-base-input"
+              className="api-base-input"
+              type="text"
+              value={apiBase}
+              onChange={(e) => setApiBase(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="radio-row">
+          <label>
+            <input
+              type="radio"
+              checked={sourceMode === 'path'}
+              onChange={() => setSourceMode('path')}
+            />
+            Local path
+          </label>
+          <label>
+            <input
+              type="radio"
+              checked={sourceMode === 'url'}
+              onChange={() => setSourceMode('url')}
+            />
+            Git URL
+          </label>
+        </div>
+
+        {sourceMode === 'path' ? (
+          <input
+            type="text"
+            placeholder="C:\path\to\java-spring-monolith"
+            value={repoPath}
+            onChange={(e) => setRepoPath(e.target.value)}
+          />
+        ) : (
+          <input
+            type="text"
+            placeholder="https://github.com/org/monolith.git"
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+          />
+        )}
+
+        <label className="infra-toggle">
+          <input
+            type="checkbox"
+            checked={includeInfraRepo}
+            onChange={(e) => setIncludeInfraRepo(e.target.checked)}
+          />
+          Infra lives in a <em>different</em> repo (optional — if it's in this same repo, it's
+          detected automatically)
+        </label>
+
+        {includeInfraRepo && (
+          <div className="infra-repo-fields">
+            <div className="radio-row">
+              <label>
+                <input
+                  type="radio"
+                  checked={infraSourceMode === 'path'}
+                  onChange={() => setInfraSourceMode('path')}
+                />
+                Local path
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  checked={infraSourceMode === 'url'}
+                  onChange={() => setInfraSourceMode('url')}
+                />
+                Git URL
+              </label>
+            </div>
+            {infraSourceMode === 'path' ? (
+              <input
+                type="text"
+                placeholder="C:\path\to\infra-repo"
+                value={infraRepoPath}
+                onChange={(e) => setInfraRepoPath(e.target.value)}
+              />
+            ) : (
+              <input
+                type="text"
+                placeholder="https://github.com/org/infra.git"
+                value={infraRepoUrl}
+                onChange={(e) => setInfraRepoUrl(e.target.value)}
+              />
+            )}
+          </div>
+        )}
+
+        <textarea
+          placeholder="Free-text instructions for the refactor (e.g. keep the payments flow synchronous)..."
+          value={instructions}
+          onChange={(e) => setInstructions(e.target.value)}
+          rows={3}
+        />
+
+        <button type="submit" disabled={analyzing}>
+          {analyzing ? 'Analyzing…' : 'Analyze'}
+        </button>
+      </form>
+
+      {error && <div className="panel error">{error}</div>}
+
+      {!analysis ? (
+        <section className="panel panel-pending">
+          <div className="panel-heading">
+            <span className="step-badge step-badge-pending">2</span>
+            <h2>Analysis summary</h2>
+          </div>
+          <p className="empty">
+            Run analysis to see API endpoints, Spring beans, bean dependencies, JPA entities,
+            and entity relations pulled from the repo.
+          </p>
+        </section>
+      ) : (
+        <>
+          <section className="panel summary">
+            <div className="panel-heading">
+              <span className="step-badge">2</span>
+              <h2>Analysis summary — {analysis.repoName}</h2>
+            </div>
+            <ul>
+              <li>Java files scanned<strong>{analysis.javaFilesScanned}</strong></li>
+              <li>API endpoints<strong>{analysis.apiEndpoints.length}</strong></li>
+              <li>Spring beans<strong>{analysis.beans.length}</strong></li>
+              <li>Bean dependencies<strong>{analysis.beanDependencies.length}</strong></li>
+              <li>JPA entities<strong>{analysis.entities.length}</strong></li>
+              <li>Entity relations<strong>{analysis.entityRelations.length}</strong></li>
+              <li>Package deps (jdeps)<strong>{analysis.packageDependencies.length}</strong></li>
+            </ul>
+            {analysis.infraSummary && (
+              <div className="infra-summary">
+                <strong>Infra repo — {analysis.infraSummary.repoName}</strong>
+                <span className="infra-summary-note">file inventory only, not deeply analyzed</span>
+                <ul>
+                  <li>Terraform<strong>{analysis.infraSummary.terraformFiles.length}</strong></li>
+                  <li>Kubernetes/Helm<strong>{analysis.infraSummary.kubernetesOrHelmFiles.length}</strong></li>
+                  <li>Docker/Compose<strong>{analysis.infraSummary.dockerFiles.length}</strong></li>
+                  <li>CI config<strong>{analysis.infraSummary.ciConfigFiles.length}</strong></li>
+                </ul>
+              </div>
+            )}
+            {analysis.warnings.length > 0 && (
+              <div className="warnings">
+                <strong>Warnings:</strong>
+                <ul>
+                  {analysis.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              </div>
+            )}
+            <div className="button-row">
+              <button onClick={handleGeneratePlan} disabled={planning}>
+                {planning ? 'Generating refactor plan…' : 'Generate refactor plan'}
+              </button>
+              {analysis.infraSummary && (
+                <button onClick={handleGenerateAwsPlan} disabled={generatingAwsPlan}>
+                  {generatingAwsPlan ? 'Generating AWS plan…' : 'Generate AWS Terraform plan'}
+                </button>
+              )}
+            </div>
+          </section>
+
+          <StatTable
+            title="API endpoints"
+            rows={analysis.apiEndpoints}
+            columns={[
+              { key: 'httpMethod', label: 'Method' },
+              { key: 'path', label: 'Path' },
+              { key: 'controllerClass', label: 'Controller' },
+              { key: 'methodName', label: 'Method name' },
+            ]}
+          />
+          <StatTable
+            title="Spring beans"
+            rows={analysis.beans}
+            columns={[
+              { key: 'className', label: 'Class' },
+              { key: 'packageName', label: 'Package' },
+              { key: 'stereotype', label: 'Stereotype' },
+            ]}
+          />
+          <StatTable
+            title="JPA entities"
+            rows={analysis.entities}
+            columns={[
+              { key: 'className', label: 'Class' },
+              { key: 'packageName', label: 'Package' },
+              { key: 'tableName', label: 'Table' },
+            ]}
+          />
+        </>
+      )}
+
+      {!reportMarkdown ? (
+        <section className="panel panel-pending">
+          <div className="panel-heading">
+            <span className="step-badge step-badge-pending">3</span>
+            <h2>Refactor plan</h2>
+          </div>
+          <p className="empty">
+            Once analysis is complete, generate a refactor plan with proposed service
+            boundaries, coupling/shared-table risks, and a strangler-fig migration sequence.
+          </p>
+        </section>
+      ) : (
+        <section className="panel report">
+          <div className="panel-heading">
+            <span className="step-badge">3</span>
+            <h2>Refactor plan</h2>
+          </div>
+          <div className="markdown-body">
+            <MarkdownReport markdown={reportMarkdown} />
+          </div>
+        </section>
+      )}
+
+      {analysis?.infraSummary && (
+        awsPlanMarkdown ? (
+          <section className="panel report">
+            <div className="panel-heading">
+              <span className="step-badge">4</span>
+              <h2>AWS Terraform plan</h2>
+            </div>
+            <div className="markdown-body">
+              <MarkdownReport markdown={awsPlanMarkdown} />
+            </div>
+          </section>
+        ) : (
+          <section className="panel panel-pending">
+            <div className="panel-heading">
+              <span className="step-badge step-badge-pending">4</span>
+              <h2>AWS Terraform plan</h2>
+            </div>
+            <p className="empty">
+              Click "Generate AWS Terraform plan" above to propose an AWS architecture and
+              generate Terraform for the infra repo you provided.
+            </p>
+          </section>
+        )
+      )}
+    </div>
+  )
+}

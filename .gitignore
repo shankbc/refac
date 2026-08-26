@@ -1,0 +1,31 @@
+# Build output
+target/
+build/
+dist/
+frontend/node_modules/
+*.log
+
+# Secrets — never commit real keys/tokens/env files
+.env
+.env.*
+*.pem
+*.key
+
+# Terraform local state and working files — never commit state (it can contain resource
+# details/ARNs) or the provider plugin cache. terraform/.terraform.lock.hcl IS committed
+# on purpose (pins provider versions) — don't add it here.
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/*.tfplan
+terraform/crash.log
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Claude Code local session state (not project source)
+.claude/
