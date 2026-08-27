@@ -164,7 +164,7 @@ changing how the tool itself works.
   architecture diagram (via `mermaid` + `react-markdown`/`remark-gfm` on the frontend), not a
   full endpoint/bean dump — the analysis tables already show that detail.
 
-### AI planner: two swappable implementations
+### AI planner: swappable across providers
 
 The brief calls for the **GitHub Copilot SDK for Java** (public preview). Initially I couldn't
 confirm that SDK's actual API surface from training knowledge alone, so rather than guess at
@@ -193,9 +193,19 @@ Central (`mvn dependency:get`), inspected it with `javap`, and cross-checked aga
   prompt text, the model never actually needs file/shell tools to do this job, so the session
   now locks `SessionConfig.setAvailableTools(List.of())` — no tools at all, pure text in/out.
   Re-verified live after the change: same report quality, no file-write side effect.
+- [`OpenAiPlannerClient`](backend/src/main/java/com/refactortool/planner/OpenAiPlannerClient.java) —
+  a second real implementation, against OpenAI's Chat Completions API (or anything API-compatible
+  with it — Azure OpenAI, a local Ollama/LM Studio server, etc., via `planner.openai.base-url`).
+  Proves `AiPlannerClient` is a genuine swap point rather than a Copilot-specific claim: it shares
+  the exact same prompts as the Copilot implementation (factored out into
+  [`PlannerPrompts`](backend/src/main/java/com/refactortool/planner/PlannerPrompts.java) so a
+  prompt fix lands for both providers at once) and only differs in how it calls a model. **Not
+  yet verified against a live account** — no OpenAI API key was available while writing it —
+  unlike the Copilot integration above; test it against a real key before relying on it.
 
-Setup steps for the Copilot-backed planner (CLI install, auth, which file to edit) are in
-[SETUP.md](SETUP.md) rather than duplicated here.
+Setup steps for either real provider (CLI/API key setup, which file to edit) are in
+[SETUP.md](SETUP.md) rather than duplicated here — including a section on wiring up a different
+provider entirely (Gemini, direct Anthropic API, etc.) if neither of these two fits.
 
 ### API
 

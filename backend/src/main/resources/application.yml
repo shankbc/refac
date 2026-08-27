@@ -9,10 +9,15 @@ spring:
       max-file-size: 20MB
       max-request-size: 20MB
 
-# local  = rule-based heuristic planner, no external AI call (MVP default)
+# local   = rule-based heuristic planner, no external AI call (MVP default)
 # copilot = GitHub Copilot SDK for Java (real, wired in — see CopilotSdkPlannerClient).
 #           Requires the GitHub Copilot CLI (1.0.55-5+) installed and on PATH, authenticated
 #           either interactively (`copilot` then /login) or via copilot.github-token below.
+# openai  = OpenAI's Chat Completions API, or anything API-compatible with it (see
+#           OpenAiPlannerClient) — requires an API key, see openai.api-key below. Adding a
+#           different provider entirely (Gemini, a local Ollama model, etc.) means writing one
+#           more class in the same shape — see the "Adding a new AI provider" section of
+#           SETUP.md.
 planner:
   provider: local
   copilot:
@@ -20,6 +25,13 @@ planner:
     timeout-seconds: 180
     # github-token: set via GITHUB_TOKEN env var instead of committing it here
     # cli-path: only needed if `copilot` isn't on PATH
+  openai:
+    model: gpt-5.6-sol
+    timeout-seconds: 180
+    base-url: https://api.openai.com/v1
+    # api-key: set via OPENAI_API_KEY env var instead of committing it here
+    # base-url: point this at any OpenAI-Chat-Completions-compatible endpoint (Azure OpenAI's
+    #           deployment path, a local Ollama/LM Studio server, etc.) to use that instead
 
 logging:
   level:

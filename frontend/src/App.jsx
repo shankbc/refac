@@ -275,6 +275,20 @@ function parsedGraphToGifBlob(mermaidCode) {
   return new Blob([gif.bytes()], { type: 'image/gif' })
 }
 
+/**
+ * An inline SVG rather than a unicode arrow glyph (⬇) — the glyph's rendering depends on
+ * whatever font the browser falls back to for that codepoint, and on at least one real
+ * environment it rendered as a bare vertical bar instead of an arrow. An SVG renders identically
+ * everywhere.
+ */
+function DownloadIcon() {
+  return (
+    <svg className="download-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M8 1.5v9M4.5 7l3.5 3.5L11.5 7M2.5 13.5h11" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -286,7 +300,305 @@ function downloadBlob(blob, filename) {
   URL.revokeObjectURL(url)
 }
 
-function MermaidDiagram({ code }) {
+let crc32Table
+function crc32(bytes) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256)
+    for (let n = 0; n < 256; n++) {
+      let c = n
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      crc32Table[n] = c
+    }
+  }
+  let crc = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) crc = crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/**
+ * A minimal ZIP file (STORE method — no compression, so no deflate implementation needed).
+ * Same "write it ourselves instead of adding a dependency" approach as the GIF/drawio exporters
+ * above: this only needs to produce a file a normal unzip tool accepts, not compress anything.
+ */
+function createZipBlob(files) {
+  const encoder = new TextEncoder()
+  const now = new Date()
+  const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f)
+  const dosDate = (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0xf) << 5) | (now.getDate() & 0x1f)
+
+  const localChunks = []
+  const centralChunks = []
+  let offset = 0
+
+  for (const { name, content } of files) {
+    const nameBytes = encoder.encode(name)
+    const dataBytes = encoder.encode(content)
+    const crc = crc32(dataBytes)
+
+    const local = new DataView(new ArrayBuffer(30))
+    local.setUint32(0, 0x04034b50, true)
+    local.setUint16(4, 20, true)
+    local.setUint16(6, 0, true)
+    local.setUint16(8, 0, true)
+    local.setUint16(10, dosTime, true)
+    local.setUint16(12, dosDate, true)
+    local.setUint32(14, crc, true)
+    local.setUint32(18, dataBytes.length, true)
+    local.setUint32(22, dataBytes.length, true)
+    local.setUint16(26, nameBytes.length, true)
+    local.setUint16(28, 0, true)
+    localChunks.push(new Uint8Array(local.buffer), nameBytes, dataBytes)
+
+    const central = new DataView(new ArrayBuffer(46))
+    central.setUint32(0, 0x02014b50, true)
+    central.setUint16(4, 20, true)
+    central.setUint16(6, 20, true)
+    central.setUint16(8, 0, true)
+    central.setUint16(10, 0, true)
+    central.setUint16(12, dosTime, true)
+    central.setUint16(14, dosDate, true)
+    central.setUint32(16, crc, true)
+    central.setUint32(20, dataBytes.length, true)
+    central.setUint32(24, dataBytes.length, true)
+    central.setUint16(28, nameBytes.length, true)
+    central.setUint16(30, 0, true)
+    central.setUint16(32, 0, true)
+    central.setUint16(34, 0, true)
+    central.setUint16(36, 0, true)
+    central.setUint32(38, 0, true)
+    central.setUint32(42, offset, true)
+    centralChunks.push(new Uint8Array(central.buffer), nameBytes)
+
+    offset += 30 + nameBytes.length + dataBytes.length
+  }
+
+  const centralDirOffset = offset
+  const centralDirSize = centralChunks.reduce((sum, c) => sum + c.length, 0)
+
+  const eocd = new DataView(new ArrayBuffer(22))
+  eocd.setUint32(0, 0x06054b50, true)
+  eocd.setUint16(4, 0, true)
+  eocd.setUint16(6, 0, true)
+  eocd.setUint16(8, files.length, true)
+  eocd.setUint16(10, files.length, true)
+  eocd.setUint32(12, centralDirSize, true)
+  eocd.setUint32(16, centralDirOffset, true)
+  eocd.setUint16(20, 0, true)
+
+  return new Blob([...localChunks, ...centralChunks, new Uint8Array(eocd.buffer)], { type: 'application/zip' })
+}
+
+/**
+ * The AWS Terraform system prompt (see CopilotSdkPlannerClient's AWS_TERRAFORM_SYSTEM_PROMPT)
+ * asks for one "### `filename.tf`" heading immediately followed by one fenced code block per
+ * file, inside a "## ... Generated Terraform Code" section. Pulling that section out of the raw
+ * markdown string (rather than trying to restructure react-markdown's already-rendered element
+ * tree) lets it render as a tabbed file viewer instead of one long scroll of code blocks.
+ * Returns null if the markdown doesn't have a recognizable Terraform-code section (e.g. the
+ * plain refactor-plan report, or the local heuristic planner's AWS output).
+ */
+function extractTerraformFiles(markdown) {
+  const headingRe = /^##\s+.*Terraform Code.*$/im
+  const headingMatch = headingRe.exec(markdown)
+  if (!headingMatch) return null
+
+  const afterHeadingStart = headingMatch.index + headingMatch[0].length
+  const rest = markdown.slice(afterHeadingStart)
+  const nextHeadingMatch = /^##\s+/m.exec(rest)
+  const sectionEnd = nextHeadingMatch ? afterHeadingStart + nextHeadingMatch.index : markdown.length
+  const sectionBody = markdown.slice(afterHeadingStart, sectionEnd)
+
+  const fileRe = /###\s*`([^`]+)`\s*\n+```[a-zA-Z]*\n([\s\S]*?)```/g
+  const files = []
+  let m
+  while ((m = fileRe.exec(sectionBody))) {
+    files.push({ name: m[1].trim(), code: m[2].replace(/\n$/, '') })
+  }
+  if (files.length === 0) return null
+
+  return {
+    before: markdown.slice(0, headingMatch.index),
+    heading: headingMatch[0].replace(/^##\s+/, ''),
+    files,
+    after: markdown.slice(sectionEnd),
+  }
+}
+
+const markdownComponents = {
+  pre({ children }) {
+    const child = Array.isArray(children) ? children[0] : children
+    if (child?.type === MermaidDiagram) return child
+    return <pre>{children}</pre>
+  },
+  code({ className, children }) {
+    if (/language-(mermaid|mmd)/i.test(className || '')) {
+      return <MermaidDiagram code={String(children).replace(/\n$/, '')} />
+    }
+    return <code className={className}>{children}</code>
+  },
+  table({ children }) {
+    return (
+      <div className="table-scroll">
+        <table>{children}</table>
+      </div>
+    )
+  },
+  /**
+   * Reports (esp. "Notes and Simplifications") tend to write list items as "**Term**: long
+   * explanation" — as plain prose that reads as a dense wall of near-identical paragraphs. When
+   * an item starts with a bold term, pull it out as a card label instead, so the list becomes
+   * scannable by term first. Plain list items (no leading bold) render unchanged.
+   */
+  li({ children }) {
+    const items = Array.isArray(children) ? children : [children]
+    const unwrapped = items.length === 1 && items[0]?.type === 'p' ? items[0].props.children : items
+    const parts = Array.isArray(unwrapped) ? unwrapped : [unwrapped]
+    const [first, ...rest] = parts
+    if (first?.type === 'strong') {
+      return (
+        <li className="note-card">
+          <span className="note-card-term">{first.props.children}</span>
+          <span className="note-card-body">{rest}</span>
+        </li>
+      )
+    }
+    return <li>{children}</li>
+  },
+}
+
+function TerraformFilesPanel({ heading, files }) {
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [copiedIndex, setCopiedIndex] = useState(null)
+  const [copiedAll, setCopiedAll] = useState(false)
+  const [copyError, setCopyError] = useState(null)
+  const active = files[activeIndex]
+
+  async function copyFile(index) {
+    setCopyError(null)
+    try {
+      await navigator.clipboard.writeText(files[index].code)
+      setCopiedIndex(index)
+      setTimeout(() => setCopiedIndex((i) => (i === index ? null : i)), 1500)
+    } catch {
+      setCopyError("Couldn't copy — your browser blocked clipboard access. Select the code below and copy it manually.")
+    }
+  }
+
+  async function copyAll() {
+    setCopyError(null)
+    try {
+      await navigator.clipboard.writeText(files.map((f) => `# ${f.name}\n${f.code}`).join('\n\n'))
+      setCopiedAll(true)
+      setTimeout(() => setCopiedAll(false), 1500)
+    } catch {
+      setCopyError("Couldn't copy — your browser blocked clipboard access. Try the download button instead.")
+    }
+  }
+
+  function downloadZip() {
+    downloadBlob(createZipBlob(files.map((f) => ({ name: f.name, content: f.code }))), 'terraform.zip')
+  }
+
+  const codeLines = active.code.split('\n')
+
+  return (
+    <div className="tf-files">
+      <h2>{heading}</h2>
+
+      <div className="tf-tabs">
+        {files.map((f, i) => (
+          <button
+            key={f.name}
+            type="button"
+            className={`tf-tab${i === activeIndex ? ' tf-tab-active' : ''}`}
+            onClick={() => setActiveIndex(i)}
+          >
+            {f.name}
+          </button>
+        ))}
+      </div>
+
+      <div className="tf-code-frame">
+        <div className="tf-code-toolbar">
+          <span className="tf-code-filename">{active.name}</span>
+          <div className="tf-file-actions">
+            <button type="button" className="tf-action-btn" onClick={() => copyFile(activeIndex)}>
+              {copiedIndex === activeIndex ? 'Copied' : 'Copy file'}
+            </button>
+            <button type="button" className="tf-action-btn" onClick={copyAll}>
+              {copiedAll ? 'Copied all' : 'Copy all'}
+            </button>
+            <button type="button" className="tf-action-btn" onClick={downloadZip}>
+              <DownloadIcon /> Download .zip
+            </button>
+          </div>
+        </div>
+        {copyError && <p className="tf-copy-error">{copyError}</p>}
+        <div className="tf-code">
+          {codeLines.map((line, i) => (
+            <div className="tf-code-line" key={i}>
+              <span className="tf-line-number">{i + 1}</span>
+              <span className="tf-line-content">{line}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Models get architecture-beta wrong in a handful of specific, mechanical ways, confirmed
+ * against real generated output rather than suspected — and prompt wording alone hasn't
+ * reliably stopped them (one kept doing the exact "wrong" example the prompt itself showed).
+ * Rather than keep chasing new wrong-keyword variants in the prompt indefinitely, correct the
+ * well-understood cases here so any provider's output renders even when it gets these details
+ * wrong:
+ *
+ * 1. A bare `end` line — that's flowchart/subgraph's closing keyword; architecture-beta has no
+ *    closing keyword at all (nesting is purely the `in {parentId}` clause), so it's dropped.
+ * 2. An invented statement keyword instead of the only two this grammar actually has (`group`,
+ *    `service`) — e.g. `internet-gateway igw(...)[...]` or `endpoint sqs(...)[...]`. Whichever
+ *    keyword it used is discarded and replaced with `group` if that id is later referenced as
+ *    a parent (`in {id}`) anywhere else in the diagram, `service` otherwise.
+ * 3. A spurious trailing `:SIDE` after an edge's target id, e.g. `alb:R --> T:eks:L` instead of
+ *    `alb:R --> T:eks`.
+ */
+function sanitizeMermaidCode(code) {
+  if (!/^\s*architecture-beta/i.test(code)) return code
+
+  const lines = code.split('\n')
+  const parentIds = new Set()
+  for (const line of lines) {
+    const m = line.match(/\bin\s+([\w-]+)\b/)
+    if (m) parentIds.add(m[1])
+  }
+
+  const declRe = /^(\s*)([\w-]+)\s+([\w-]+)\(([^)]*)\)\[([^\]]*)\](.*)$/
+  const edgeRe = /^(\s*[\w-]+:[TBLR]\s*(?:-->|<-->|<--)\s*[TBLR]:[\w-]+)(?::[\w-]+)+(\s*)$/
+
+  return lines
+    .map((line) => {
+      if (/^\s*end\s*$/i.test(line)) return ''
+
+      const decl = line.match(declRe)
+      if (decl) {
+        const [, indent, keyword, id, icon, label, rest] = decl
+        if (keyword !== 'group' && keyword !== 'service') {
+          const correctKeyword = parentIds.has(id) ? 'group' : 'service'
+          return `${indent}${correctKeyword} ${id}(${icon})[${label}]${rest}`
+        }
+        return line
+      }
+
+      const edge = line.match(edgeRe)
+      return edge ? edge[1] + edge[2] : line
+    })
+    .join('\n')
+}
+
+function MermaidDiagram({ code: rawCode }) {
+  const code = sanitizeMermaidCode(rawCode)
   const containerRef = useRef(null)
   const [error, setError] = useState(null)
   const [downloading, setDownloading] = useState(false)
@@ -344,10 +656,10 @@ function MermaidDiagram({ code }) {
       <div className="mermaid-diagram" ref={containerRef} />
       <div className="mermaid-toolbar">
         <button type="button" onClick={handleDownloadGif} disabled={downloading} className="mermaid-download-btn">
-          {downloading ? 'Exporting…' : '⬇ GIF'}
+          {downloading ? 'Exporting…' : <><DownloadIcon /> GIF</>}
         </button>
         <button type="button" onClick={handleDownloadDrawio} className="mermaid-download-btn">
-          ⬇ draw.io / Lucidchart (.drawio)
+          <DownloadIcon /> draw.io / Lucidchart (.drawio)
         </button>
         {downloadError && <span className="mermaid-download-error">{downloadError}</span>}
       </div>
@@ -356,25 +668,26 @@ function MermaidDiagram({ code }) {
 }
 
 function MarkdownReport({ markdown }) {
+  const tf = extractTerraformFiles(markdown)
+
+  if (!tf) {
+    return (
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+        {markdown}
+      </ReactMarkdown>
+    )
+  }
+
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        pre({ children }) {
-          const child = Array.isArray(children) ? children[0] : children
-          if (child?.type === MermaidDiagram) return child
-          return <pre>{children}</pre>
-        },
-        code({ className, children }) {
-          if (/language-(mermaid|mmd)/i.test(className || '')) {
-            return <MermaidDiagram code={String(children).replace(/\n$/, '')} />
-          }
-          return <code className={className}>{children}</code>
-        },
-      }}
-    >
-      {markdown}
-    </ReactMarkdown>
+    <>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+        {tf.before}
+      </ReactMarkdown>
+      <TerraformFilesPanel heading={tf.heading} files={tf.files} />
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+        {tf.after}
+      </ReactMarkdown>
+    </>
   )
 }
 
@@ -423,6 +736,37 @@ function describeFetchError(err, apiBase) {
       `plain "mvnw spring-boot:run" backend runs on 8080).`
   }
   return err.message
+}
+
+const STEPS = [
+  { id: 'step-1', number: 1, label: 'Ingest repo' },
+  { id: 'step-2', number: 2, label: 'Analysis' },
+  { id: 'step-3', number: 3, label: 'Refactor plan' },
+  { id: 'step-4', number: 4, label: 'AWS plan' },
+]
+
+/**
+ * A fixed step tracker so the pipeline's current position stays visible once the page scrolls
+ * past a screen or two of report content. Reflects app *state* (done/active/pending), not
+ * scroll position — simpler than a scroll-spy and still answers "where am I in the pipeline".
+ */
+function StepNav({ status, showStep4 }) {
+  const steps = showStep4 ? STEPS : STEPS.slice(0, 3)
+  return (
+    <nav className="step-nav" aria-label="Pipeline progress">
+      {steps.map((step) => (
+        <button
+          key={step.id}
+          type="button"
+          className={`step-nav-item step-nav-${status[step.id]}`}
+          onClick={() => document.getElementById(step.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+        >
+          <span className="step-nav-dot">{status[step.id] === 'done' ? '✓' : step.number}</span>
+          <span className="step-nav-label">{step.label}</span>
+        </button>
+      ))}
+    </nav>
+  )
 }
 
 export default function App() {
@@ -515,8 +859,17 @@ export default function App() {
     }
   }
 
+  const stepStatus = {
+    'step-1': analyzing ? 'active' : analysis ? 'done' : 'pending',
+    'step-2': !analysis ? 'pending' : 'done',
+    'step-3': reportMarkdown ? 'done' : planning ? 'active' : 'pending',
+    'step-4': awsPlanMarkdown ? 'done' : generatingAwsPlan ? 'active' : 'pending',
+  }
+
   return (
     <div className="app">
+      <StepNav status={stepStatus} showStep4={!!analysis?.infraSummary} />
+
       <header className="hero">
         <div className="brand-row">
           <div className="brand-mark">🧩</div>
@@ -525,7 +878,7 @@ export default function App() {
         <p className="subtitle">MVP: static analysis + refactor plan, single repo, single pass.</p>
       </header>
 
-      <form className="panel" onSubmit={handleAnalyze}>
+      <form className="panel" id="step-1" onSubmit={handleAnalyze}>
         <div className="panel-heading">
           <span className="step-badge">1</span>
           <h2>Ingest repo</h2>
@@ -638,7 +991,7 @@ export default function App() {
       {error && <div className="panel error">{error}</div>}
 
       {!analysis ? (
-        <section className="panel panel-pending">
+        <section className="panel panel-pending" id="step-2">
           <div className="panel-heading">
             <span className="step-badge step-badge-pending">2</span>
             <h2>Analysis summary</h2>
@@ -650,7 +1003,7 @@ export default function App() {
         </section>
       ) : (
         <>
-          <section className="panel summary">
+          <section className="panel summary" id="step-2">
             <div className="panel-heading">
               <span className="step-badge">2</span>
               <h2>Analysis summary — {analysis.repoName}</h2>
@@ -728,18 +1081,25 @@ export default function App() {
       )}
 
       {!reportMarkdown ? (
-        <section className="panel panel-pending">
+        <section className="panel panel-pending" id="step-3">
           <div className="panel-heading">
             <span className="step-badge step-badge-pending">3</span>
             <h2>Refactor plan</h2>
           </div>
-          <p className="empty">
-            Once analysis is complete, generate a refactor plan with proposed service
-            boundaries, coupling/shared-table risks, and a strangler-fig migration sequence.
-          </p>
+          {planning ? (
+            <div className="loading-state">
+              <span className="spinner" aria-hidden="true" />
+              Generating refactor plan…
+            </div>
+          ) : (
+            <p className="empty">
+              Once analysis is complete, generate a refactor plan with proposed service
+              boundaries, coupling/shared-table risks, and a strangler-fig migration sequence.
+            </p>
+          )}
         </section>
       ) : (
-        <section className="panel report">
+        <section className="panel report" id="step-3">
           <div className="panel-heading">
             <span className="step-badge">3</span>
             <h2>Refactor plan</h2>
@@ -752,7 +1112,7 @@ export default function App() {
 
       {analysis?.infraSummary && (
         awsPlanMarkdown ? (
-          <section className="panel report">
+          <section className="panel report" id="step-4">
             <div className="panel-heading">
               <span className="step-badge">4</span>
               <h2>AWS Terraform plan</h2>
@@ -762,18 +1122,46 @@ export default function App() {
             </div>
           </section>
         ) : (
-          <section className="panel panel-pending">
+          <section className="panel panel-pending" id="step-4">
             <div className="panel-heading">
               <span className="step-badge step-badge-pending">4</span>
               <h2>AWS Terraform plan</h2>
             </div>
-            <p className="empty">
-              Click "Generate AWS Terraform plan" above to propose an AWS architecture and
-              generate Terraform for the infra repo you provided.
-            </p>
+            {generatingAwsPlan ? (
+              <div className="loading-state">
+                <span className="spinner" aria-hidden="true" />
+                Generating AWS Terraform plan… this calls a real Copilot session and can take a
+                couple of minutes.
+              </div>
+            ) : (
+              <p className="empty">
+                Click "Generate AWS Terraform plan" above to propose an AWS architecture and
+                generate Terraform for the infra repo you provided.
+              </p>
+            )}
           </section>
         )
       )}
+
+      <footer className="app-footer">
+        <button
+          type="button"
+          className="footer-action-btn"
+          onClick={() => document.getElementById('step-1')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+        >
+          ↑ Back to top
+        </button>
+        {analysis && (
+          <button
+            type="button"
+            className="footer-action-btn footer-action-btn-primary"
+            disabled={analyzing}
+            onClick={() => handleAnalyze({ preventDefault: () => {} })}
+          >
+            ↻ Re-run analysis
+          </button>
+        )}
+      </footer>
     </div>
   )
 }

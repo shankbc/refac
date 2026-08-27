@@ -1,9 +1,12 @@
-# Setup: connecting this to your office GitHub Copilot
+# Setup: connecting this to a real AI planner
 
 This repo ships with the AI planner **off** by default (`planner.provider: local` — a
 rule-based heuristic, no external calls, nothing to configure). This doc is the checklist for
 switching it on against a real GitHub Copilot subscription. Written for someone opening this
-repo for the first time.
+repo for the first time. Prefer OpenAI/ChatGPT instead, or a different provider entirely? See
+[Using OpenAI or ChatGPT instead](#using-openai-or-chatgpt-instead) and
+[Adding a new AI provider](#adding-a-new-ai-provider) further down — the planner is a genuine
+swap point, not something wired to Copilot specifically.
 
 ## 0. Before you touch anything: data policy check
 
@@ -88,6 +91,68 @@ plan**.
 The SDK shells out to the separate `copilot` CLI process rather than calling a cloud API
 directly — if the planner fails, first confirm `copilot` alone works standalone in a plain
 terminal (run a prompt, confirm it responds) before assuming the Java side is broken.
+
+## Using OpenAI or ChatGPT instead
+
+`OpenAiPlannerClient` is a second, real implementation of the same planner interface, using
+OpenAI's Chat Completions API. It shares the exact same prompts as the Copilot implementation
+(see `PlannerPrompts`) — same report format, same AWS diagram rules — so switching providers
+doesn't change what you get back, only which model produces it.
+
+**Honesty note**: this was written and reviewed carefully, but there was no OpenAI API key
+available in the environment that built it, so — unlike the Copilot integration — it has not
+been verified against a live account. The request/response shape matches OpenAI's published API
+docs. Test it once against a real key before relying on it, and open an issue/fix it forward if
+something's off.
+
+1. Get an API key from https://platform.openai.com/api-keys.
+2. Set it as an environment variable — never write it into a file in this repo:
+   ```bash
+   export OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxxxx
+   ```
+   (PowerShell: `$env:OPENAI_API_KEY = "sk-..."`)
+3. Set the provider, same as the Copilot flow — either edit
+   [`backend/src/main/resources/application.yml`](backend/src/main/resources/application.yml)
+   (`planner.provider: openai`), or pass it as a flag:
+   ```bash
+   cd backend
+   ./mvnw spring-boot:run "-Dspring-boot.run.arguments=--planner.provider=openai --server.port=8081"
+   ```
+4. Run the frontend and point the UI's **API** field at whatever port you chose, same as the
+   Copilot instructions above.
+
+`planner.openai.model` defaults to `gpt-5.6-sol` (OpenAI's flagship as of 2026-08-27, verified
+against OpenAI's own API docs rather than assumed) — change it in `application.yml` (or
+`-Dplanner.openai.model=...`) to whatever model your account should use; check OpenAI's current
+model list, since names/availability change over time and this default will age.
+
+`planner.openai.base-url` defaults to `https://api.openai.com/v1`, but works with anything that
+implements the same `/chat/completions` shape — Azure OpenAI (with its deployment-specific
+path), or a local runner like Ollama or LM Studio, without writing new code. If that's the
+route you want, this is likely already the simplest way to try a non-cloud model against this
+tool.
+
+## Adding a new AI provider
+
+Want Gemini, Claude via the direct Anthropic API, or something else entirely? The planner is
+built around one interface — `AiPlannerClient` (two methods: `generateRefactorPlan` and
+`generateAwsTerraformPlan`) — and Spring picks whichever implementation matches
+`planner.provider` via `@ConditionalOnProperty`. Adding a provider means:
+
+1. Write a class implementing `AiPlannerClient`, annotated
+   `@Component` + `@ConditionalOnProperty(name = "planner.provider", havingValue = "yourname")`
+   (see `OpenAiPlannerClient` for a small, complete example — plain JDK `HttpClient`, no SDK
+   dependency required unless the provider needs one).
+2. Reuse the existing prompts from `PlannerPrompts` rather than writing new ones — they're
+   provider-agnostic markdown/Mermaid instructions, not Copilot- or OpenAI-specific, and reusing
+   them means a prompt fix (like the Mermaid nesting rule already in there) reaches every
+   provider at once instead of drifting between copies.
+3. Add whatever config properties you need under `planner.yourname.*` in `application.yml`,
+   following the same pattern as `planner.copilot.*` / `planner.openai.*` (API key from an env
+   var fallback, never a committed default).
+4. Set `planner.provider=yourname` to activate it — no changes needed anywhere else (the
+   controller, the analysis pipeline, and the frontend all only ever talk to the
+   `AiPlannerClient` interface).
 
 ## What was cleaned up before this repo went public
 
