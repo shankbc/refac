@@ -108,6 +108,13 @@ public class CopilotSdkPlannerClient implements AiPlannerClient {
                - `group {id}({icon})[{Label}]` for containers (e.g. the VPC, a subnet); nest with \
                  `in {parentId}`.
                - `service {id}({icon})[{Label}]` for each resource, optionally `in {groupId}`.
+               - `{groupId}` in an `in {groupId}` clause — on either a `group` or a `service` \
+                 line — MUST be an id declared with `group`, never another `service`. A service \
+                 can never contain another service. This is a real, common mistake: e.g. an ECS \
+                 Fargate task is not "inside" the ECS Cluster service — both are peers inside the \
+                 same subnet `group`. Wrong: `service fargate(...)[...] in ecs` (ecs is a \
+                 service). Right: `service fargate(...)[...] in privateSubnet` (privateSubnet is \
+                 a group), with `ecs` also declared `in privateSubnet` as a sibling.
                - Edges: `{id}:{SIDE} {arrow} {SIDE}:{id2}` where SIDE is T/B/L/R and arrow is \
                  `-->`, `<-->`, or `<--`. Every edge needs a side on both ends.
 

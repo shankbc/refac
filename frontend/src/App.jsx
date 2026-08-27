@@ -408,6 +408,23 @@ function StatTable({ title, rows, columns }) {
   )
 }
 
+/**
+ * fetch() itself (as opposed to an HTTP error response) only throws when the request never
+ * reached a server at all — wrong port, nothing listening, DNS failure, etc. Browsers report
+ * that as a generic TypeError ("Failed to fetch" in Chrome, "NetworkError..." in Firefox) with
+ * no indication of *why* — which reads as a mysterious app bug when it's actually almost always
+ * just the API field pointing at a port nothing is running on. Naming that explicitly here saves
+ * whoever hits this a debugging session.
+ */
+function describeFetchError(err, apiBase) {
+  if (err instanceof TypeError) {
+    return `Can't reach the backend at ${apiBase} — check that it's running and that this ` +
+      `field has the right port (the default assumes a Copilot-connected backend on 8081; a ` +
+      `plain "mvnw spring-boot:run" backend runs on 8080).`
+  }
+  return err.message
+}
+
 export default function App() {
   const [apiBase, setApiBase] = useState(DEFAULT_API_BASE)
   const [sourceMode, setSourceMode] = useState('path')
@@ -452,7 +469,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.message || 'Analysis failed')
       setAnalysis(data)
     } catch (err) {
-      setError(err.message)
+      setError(describeFetchError(err, apiBase))
     } finally {
       setAnalyzing(false)
     }
@@ -472,7 +489,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.message || 'Plan generation failed')
       setReportMarkdown(data.reportMarkdown)
     } catch (err) {
-      setError(err.message)
+      setError(describeFetchError(err, apiBase))
     } finally {
       setPlanning(false)
     }
@@ -492,7 +509,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.message || 'AWS Terraform plan generation failed')
       setAwsPlanMarkdown(data.reportMarkdown)
     } catch (err) {
-      setError(err.message)
+      setError(describeFetchError(err, apiBase))
     } finally {
       setGeneratingAwsPlan(false)
     }
